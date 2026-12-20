@@ -12,6 +12,7 @@ from sqlalchemy import text
 from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.concurrency import run_in_threadpool
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.middleware.sessions import SessionMiddleware
@@ -113,7 +114,8 @@ IS_PROD = _is_prod()
 
 sentry_sdk.init(
     dsn=os.getenv("SENTRY_DSN", ""),
-    environment=os.getenv("ENV", "development"),
+    # На Render ENV может быть не задан — тогда это всё равно рабочий сервер
+    environment=(os.getenv("ENV", "") or "").strip() or ("production" if IS_PROD else "development"),
     traces_sample_rate=0.3 if IS_PROD else 1.0,
 )
 
@@ -180,6 +182,64 @@ if IS_PROD:
     weak_secrets = {"", "dev-secret-change-me", "change-me", "changeme"}
     if SESSION_SECRET.strip().lower() in weak_secrets or len(SESSION_SECRET) < 32:
         raise RuntimeError("Unsafe SESSION_SECRET for production. Set strong random secret (>=32 chars).")
+
+
+def _tenant_snapshot(t) -> dict | None:
+    if t is None:
+        return None
+    return {
+        "id": t.id,
+        "is_active": bool(getattr(t, "is_active", False)),
+        "parent_tenant_id": t.parent_tenant_id,
+        "access_until": getattr(t, "access_until", None),
+    }
+
+
+def _load_auth_state(uid, check_session_version: bool, active_tid, home_tid) -> dict:
+    """Читает из базы всё, что нужно AuthGuardMiddleware, одной сессией.
+
+    Вызывается в пуле потоков, чтобы не блокировать event loop.
+    Возвращает простые словари (не ORM-объекты), логика решений — в middleware.
+    """
+    from app.models.auth import Tenant
+
+    state: dict = {}
+    db = SessionLocal()
+    try:
+        if check_session_version:
+            # Как и раньше: сбой этой проверки не должен ронять запрос
+            try:
+                user = db.query(AuthUser).filter(AuthUser.id == int(uid)).first()
+                state["auth_found"] = user is not None
+                state["auth_session_version"] = user.session_version if user else None
+            except Exception:
+                db.rollback()
+
+        if active_tid:
+            try:
+                t = db.query(Tenant).filter(Tenant.id == int(active_tid)).first()
+
+                # Активный филиал недоступен или не из нашей сети → домой
+                if str(active_tid) != str(home_tid):
+                    valid_branch = (
+                        t is not None
+                        and bool(getattr(t, "is_active", False))
+                        and t.parent_tenant_id is not None
+                        and str(t.parent_tenant_id) == str(home_tid)
+                    )
+                    if not valid_branch:
+                        state["fell_back_home"] = True
+                        t = db.query(Tenant).filter(Tenant.id == int(home_tid)).first()
+
+                state["tenant"] = _tenant_snapshot(t)
+                if t is not None and bool(getattr(t, "is_active", False)) and t.parent_tenant_id:
+                    root = db.query(Tenant).filter(Tenant.id == int(t.parent_tenant_id)).first()
+                    state["root"] = _tenant_snapshot(root)
+            except Exception as e:
+                state["tenant_error"] = e
+    finally:
+        db.close()
+    return state
 
 
 class AuthGuardMiddleware(BaseHTTPMiddleware):
@@ -257,23 +317,30 @@ class AuthGuardMiddleware(BaseHTTPMiddleware):
             except Exception:
                 pass
 
+        # Все обращения к базе для проверок ниже — одним заходом и в отдельном
+        # потоке: синхронный запрос прямо в async-middleware блокировал весь
+        # сервер, и запросы кассиров (например, предпросмотр списания) вставали в очередь.
+        need_tenant = (path.startswith("/admin") or path.startswith("/api")) and bool(uid)
+        home_tid_pre = sess.get("home_tenant_id") or sess.get("tenant_id")
+        active_tid_pre = sess.get("active_tenant_id") or home_tid_pre
+        session_ver = sess.get("session_version") if (uid and sess.get("uid")) else None
+        auth_state: dict = {}
+        if session_ver is not None or (need_tenant and active_tid_pre):
+            auth_state = await run_in_threadpool(
+                _load_auth_state,
+                uid,
+                session_ver is not None,
+                active_tid_pre if need_tenant else None,
+                home_tid_pre if need_tenant else None,
+            )
+
         # Проверка session_version (logout из всех устройств)
-        if uid and sess.get("uid"):
-            try:
-                session_ver = sess.get("session_version")
-                if session_ver is not None:
-                    db = SessionLocal()
-                    try:
-                        user = db.query(AuthUser).filter(AuthUser.id == int(uid)).first()
-                        if user and user.session_version != session_ver:
-                            request.session.clear()
-                            if path.startswith("/api"):
-                                return JSONResponse({"detail": "Session expired. Please login again."}, status_code=401)
-                            return RedirectResponse(url="/auth?e=expired", status_code=303)
-                    finally:
-                        db.close()
-            except Exception:
-                pass
+        if session_ver is not None and auth_state.get("auth_found"):
+            if auth_state.get("auth_session_version") != session_ver:
+                request.session.clear()
+                if path.startswith("/api"):
+                    return JSONResponse({"detail": "Session expired. Please login again."}, status_code=401)
+                return RedirectResponse(url="/auth?e=expired", status_code=303)
 
         # Audit log — логирование доступа к данным
         if path.startswith("/api") and uid:
@@ -301,27 +368,31 @@ class AuthGuardMiddleware(BaseHTTPMiddleware):
             home_tid = sess.get("home_tenant_id") or sess.get("tenant_id")
             active_tid = sess.get("active_tenant_id") or home_tid
             if active_tid:
-                from app.models.auth import Tenant
-                db = SessionLocal()
-                try:
-                    t = db.query(Tenant).filter(Tenant.id == int(active_tid)).first()
+                if auth_state.get("tenant_error"):
+                    # База не ответила — как и раньше, это ошибка запроса, а не тихий пропуск
+                    raise auth_state["tenant_error"]
 
-                    # Активный филиал недоступен или не из нашей сети → домой
-                    if str(active_tid) != str(home_tid):
-                        valid_branch = (
-                            t is not None
-                            and bool(getattr(t, "is_active", False))
-                            and t.parent_tenant_id is not None
-                            and str(t.parent_tenant_id) == str(home_tid)
-                        )
-                        if not valid_branch:
-                            request.session["active_tenant_id"] = home_tid
-                            active_tid = home_tid
-                            t = db.query(Tenant).filter(Tenant.id == int(home_tid)).first()
-                            if request.state.user is not None:
-                                request.state.user["tenant_id"] = home_tid
+                t = auth_state.get("tenant")
+                if auth_state.get("fell_back_home"):
+                    request.session["active_tenant_id"] = home_tid
+                    active_tid = home_tid
+                    if request.state.user is not None:
+                        request.state.user["tenant_id"] = home_tid
 
-                    if not t or not bool(getattr(t, "is_active", False)):
+                if not t or not bool(t.get("is_active")):
+                    request.session.clear()
+                    if path.startswith("/api"):
+                        return JSONResponse({"detail": "Account disabled"}, status_code=403)
+                    return RedirectResponse(
+                        url=f"/auth?next={quote('/admin')}&e=disabled",
+                        status_code=303,
+                    )
+
+                # Корень сети: подписка и is_active проверяются по нему
+                root = t
+                if t.get("parent_tenant_id"):
+                    root = auth_state.get("root")
+                    if not root or not bool(root.get("is_active")):
                         request.session.clear()
                         if path.startswith("/api"):
                             return JSONResponse({"detail": "Account disabled"}, status_code=403)
@@ -330,39 +401,24 @@ class AuthGuardMiddleware(BaseHTTPMiddleware):
                             status_code=303,
                         )
 
-                    # Корень сети: подписка и is_active проверяются по нему
-                    root = t
-                    if t.parent_tenant_id:
-                        root = db.query(Tenant).filter(Tenant.id == int(t.parent_tenant_id)).first()
-                        if not root or not bool(getattr(root, "is_active", False)):
-                            request.session.clear()
-                            if path.startswith("/api"):
-                                return JSONResponse({"detail": "Account disabled"}, status_code=403)
-                            return RedirectResponse(
-                                url=f"/auth?next={quote('/admin')}&e=disabled",
-                                status_code=303,
-                            )
+                network_id = root["id"] if root else int(active_tid)
+                if request.state.user is not None:
+                    request.state.user["network_id"] = network_id
+                if sess.get("network_id") != network_id:
+                    request.session["network_id"] = network_id
 
-                    network_id = root.id if root else int(active_tid)
-                    if request.state.user is not None:
-                        request.state.user["network_id"] = network_id
-                    if sess.get("network_id") != network_id:
-                        request.session["network_id"] = network_id
-
-                    access_until = getattr(root, "access_until", None) if root else None
-                    if access_until is not None and access_until < datetime.utcnow():
-                        request.session.clear()
-                        if path.startswith("/api"):
-                            return JSONResponse({"detail": "Subscription expired"}, status_code=402)
-                        next_url = request.url.path
-                        if request.url.query:
-                            next_url += "?" + request.url.query
-                        return RedirectResponse(
-                            url=f"/auth?next={quote(next_url)}&e=expired",
-                            status_code=303,
-                        )
-                finally:
-                    db.close()
+                access_until = root.get("access_until") if root else None
+                if access_until is not None and access_until < datetime.utcnow():
+                    request.session.clear()
+                    if path.startswith("/api"):
+                        return JSONResponse({"detail": "Subscription expired"}, status_code=402)
+                    next_url = request.url.path
+                    if request.url.query:
+                        next_url += "?" + request.url.query
+                    return RedirectResponse(
+                        url=f"/auth?next={quote(next_url)}&e=expired",
+                        status_code=303,
+                    )
 
             role = str(sess.get("role") or "staff").lower()
 
