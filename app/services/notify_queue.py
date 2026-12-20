@@ -33,9 +33,10 @@ import time
 from datetime import datetime, timedelta
 
 from sqlalchemy import text, func
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from app.core.database import SessionLocal
+from app.core.database import WorkerSessionLocal, safe_close
 from app.models.broadcast import WaMessage
 
 logger = logging.getLogger(__name__)
@@ -254,27 +255,39 @@ def _worker_loop() -> None:
     last_expire = 0.0
     # После рестарта «зависшие» sending возвращаем в очередь
     try:
-        db = SessionLocal()
-        db.execute(text(
-            "UPDATE wa_messages SET status='pending' "
-            "WHERE status='sending' AND broadcast_id IS NULL AND kind='auto'"
-        ))
-        db.commit()
-        db.close()
+        db = WorkerSessionLocal()
+        try:
+            db.execute(text(
+                "UPDATE wa_messages SET status='pending' "
+                "WHERE status='sending' AND broadcast_id IS NULL AND kind='auto'"
+            ))
+            db.commit()
+        finally:
+            safe_close(db)
     except Exception as e:
         logger.warning(f"[notify-worker] reset sending failed: {e}")
 
+    db_fails = 0
     while True:
         try:
-            db: Session = SessionLocal()
+            db: Session = WorkerSessionLocal()
             try:
                 if time.monotonic() - last_expire > 600:
                     _expire_stale(db)
                     last_expire = time.monotonic()
                 did = _tick(db)
             finally:
-                db.close()
+                safe_close(db)
+            db_fails = 0
             time.sleep(1 if did else 3)
+        except OperationalError as e:
+            # Обрыв соединения с базой: пул выдаст новое на следующем проходе
+            db_fails += 1
+            if db_fails >= 3:
+                logger.error(f"[notify-worker] база недоступна {db_fails} раз подряд: {e}", exc_info=True)
+            else:
+                logger.warning(f"[notify-worker] связь с базой оборвалась, переподключаюсь: {e}")
+            time.sleep(5)
         except Exception as e:
             logger.error(f"[notify-worker] loop error: {e}", exc_info=True)
             time.sleep(10)

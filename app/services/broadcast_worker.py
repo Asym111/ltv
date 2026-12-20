@@ -31,10 +31,11 @@ import time
 from datetime import datetime
 
 from sqlalchemy import func
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings as env_settings
-from app.core.database import SessionLocal
+from app.core.database import WorkerSessionLocal, safe_close
 from app.models.broadcast import Broadcast, WaMessage
 from app.models.user import User
 from app.services.whatsapp import send_message
@@ -367,58 +368,82 @@ def _schedule_next(b: Broadcast) -> None:
     _next_at[b.id] = time.monotonic() + delay
 
 
+def _loop_iteration(db: Session) -> float:
+    """Один проход воркера. Возвращает, сколько секунд поспать до следующего.
+
+    Спим уже ПОСЛЕ закрытия сессии: раньше сессия с открытой транзакцией
+    висела всю паузу (в тихие часы по 60 сек), база рвала простаивающее
+    соединение, и db.close() падал с «SSL connection has been closed».
+    """
+    running: list[Broadcast] = (
+        db.query(Broadcast)
+        .filter(Broadcast.status == "running")
+        .order_by(Broadcast.id.asc())
+        .all()
+    )
+
+    if not running:
+        return 3
+
+    if not _in_send_window():
+        # Тихие часы: ждём открытия окна
+        return 60
+
+    now_mono = time.monotonic()
+    did_something = False
+
+    for b in running:
+        if _next_at.get(b.id, 0) > now_mono:
+            continue
+
+        # Дневной лимит номера-отправителя
+        if _sent_today_count(db, b.tenant_id, b.channel or "gray") >= int(b.daily_cap or 250):
+            # Лимит достигнут — проверим снова через 10 минут
+            _next_at[b.id] = now_mono + 600
+            if not (b.last_error or "").startswith("Дневной лимит"):
+                b.last_error = (
+                    f"Дневной лимит {b.daily_cap} сообщений достигнут — "
+                    f"рассылка продолжится завтра автоматически."
+                )
+                db.commit()
+            continue
+
+        processed = _process_one(db, b)
+        if processed:
+            did_something = True
+            _schedule_next(b)
+
+    return 1 if did_something else 2
+
+
+# После скольких обрывов связи подряд это уже не «моргнула сеть», а авария
+_DB_FAILS_BEFORE_ERROR = 3
+
+
 def _worker_loop() -> None:
     logger.info("[broadcast-worker] started")
+    db_fails = 0
     while True:
+        pause: float = 2
         try:
-            db: Session = SessionLocal()
+            db: Session = WorkerSessionLocal()
             try:
-                running: list[Broadcast] = (
-                    db.query(Broadcast)
-                    .filter(Broadcast.status == "running")
-                    .order_by(Broadcast.id.asc())
-                    .all()
-                )
-
-                if not running:
-                    time.sleep(3)
-                    continue
-
-                if not _in_send_window():
-                    # Тихие часы: ждём открытия окна
-                    time.sleep(60)
-                    continue
-
-                now_mono = time.monotonic()
-                did_something = False
-
-                for b in running:
-                    if _next_at.get(b.id, 0) > now_mono:
-                        continue
-
-                    # Дневной лимит номера-отправителя
-                    if _sent_today_count(db, b.tenant_id, b.channel or "gray") >= int(b.daily_cap or 250):
-                        # Лимит достигнут — проверим снова через 10 минут
-                        _next_at[b.id] = now_mono + 600
-                        if not (b.last_error or "").startswith("Дневной лимит"):
-                            b.last_error = (
-                                f"Дневной лимит {b.daily_cap} сообщений достигнут — "
-                                f"рассылка продолжится завтра автоматически."
-                            )
-                            db.commit()
-                        continue
-
-                    processed = _process_one(db, b)
-                    if processed:
-                        did_something = True
-                        _schedule_next(b)
-
-                time.sleep(1 if did_something else 2)
+                pause = _loop_iteration(db)
             finally:
-                db.close()
+                safe_close(db)
+            db_fails = 0
+        except OperationalError as e:
+            # Обрыв соединения с базой: пул выдаст новое на следующем проходе
+            db_fails += 1
+            pause = 5
+            if db_fails >= _DB_FAILS_BEFORE_ERROR:
+                logger.error(f"[broadcast-worker] база недоступна {db_fails} раз подряд: {e}", exc_info=True)
+            else:
+                logger.warning(f"[broadcast-worker] связь с базой оборвалась, переподключаюсь: {e}")
         except Exception as e:
             logger.error(f"[broadcast-worker] loop error: {e}", exc_info=True)
-            time.sleep(5)
+            pause = 5
+        time.sleep(pause)
 
 
 def start_broadcast_worker() -> None:
