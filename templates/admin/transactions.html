@@ -576,7 +576,7 @@ document.addEventListener("DOMContentLoaded", () => {
     await runSearch();
   });
 
-  txOpenCreateBtn.addEventListener('click', async () => {
+  async function openCreateTransaction(draft = null) {
     try {
       const options = await apiGetJson('/api/transactions/earning-options');
       earningMode = options.earning_mode;
@@ -590,22 +590,30 @@ document.addEventListener("DOMContentLoaded", () => {
     purchaseAttempt = null;
     txCreateError.classList.add('d-none');
     txCreateError.textContent = '';
-    document.getElementById('txAmount').value = 100000;
+    document.getElementById('txAmount').value = draft ? (draft.amount || '') : '100000';
     document.getElementById('txRedeem').value = 0;
     txRedeemAll.checked = false;
     txRedeemInput.readOnly = false;
     txRedeemCapHint.textContent = '';
-    document.getElementById('txPaymentMethod').value = 'CASH';
-    document.getElementById('txComment').value = '';
-    txUserPhone.value = (txPhoneInput.value || '').trim();
+    document.getElementById('txPaymentMethod').value = draft ? (draft.method || 'OTHER') : 'CASH';
+    document.getElementById('txComment').value = draft?.comment || '';
+    txUserPhone.value = draft ? (draft.phone || '') : (txPhoneInput.value || '').trim();
     document.getElementById('txFullName').value = '';
     document.getElementById('txBirthDate').value = '';
     document.getElementById('txTier').value = '';
 
     await loadClientMeta(txUserPhone.value);
+    if (draft) {
+      const name = document.getElementById('txFullName');
+      const birth = document.getElementById('txBirthDate');
+      if (!name.value) name.value = draft.name;
+      if (!birth.value) birth.value = draft.birth;
+    }
     await refreshRedeemPreview();
     txCreateModal.show();
-  });
+  }
+
+  txOpenCreateBtn.addEventListener('click', () => openCreateTransaction());
 
   txUserPhone.addEventListener('blur', async () => {
     await loadClientMeta(txUserPhone.value);
@@ -724,6 +732,30 @@ document.addEventListener("DOMContentLoaded", () => {
   if (urlParams.get('phone')) txPhoneInput.value = urlParams.get('phone');
 
   runSearch();
+
+  // A cash register handoff opens a blank draft; no mutation until «Провести».
+  if (urlParams.get('new') === '1') {
+    const cleanUrl = new URL(window.location.href);
+    const handoff = new URLSearchParams(cleanUrl.hash.slice(1));
+    const field = (name, limit) => (handoff.get(name) || '').trim().slice(0, limit);
+    const phone = field('phone', 11);
+    const amount = field('amount', 12);
+    const method = field('method', 12);
+    const birth = field('birth', 10);
+    const matchIso = birth.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    const draft = handoff.get('from') === 'lurea-kassa' ? {
+      phone: /^7\d{10}$/.test(phone) ? phone : '',
+      amount: /^[1-9]\d{0,11}$/.test(amount) ? amount : '',
+      method: ['CASH', 'CARD', 'TRANSFER', 'OTHER'].includes(method) ? method : '',
+      name: field('name', 160), comment: field('comment', 250),
+      birth: matchIso ? [matchIso[3], matchIso[2], matchIso[1]].join('.') :
+        (/^\d{2}\.\d{2}\.\d{4}$/.test(birth) ? birth : ''),
+    } : { name: '', birth: '' };
+    cleanUrl.searchParams.delete('new');
+    cleanUrl.hash = '';
+    window.history.replaceState(window.history.state, '', cleanUrl);
+    openCreateTransaction(draft);
+  }
 });
 </script>
 {% endblock %}
